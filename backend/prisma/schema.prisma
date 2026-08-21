@@ -1,0 +1,229 @@
+// Data Room domain schema — see docs/technical_decisions/ADR-004-data-room-database-schema.md
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum NodeKind {
+  FOLDER
+  FILE
+}
+
+enum FileStatus {
+  PENDING
+  UPLOADING
+  READY
+  FAILED
+}
+
+enum UploadSessionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+enum ShareSubjectType {
+  USER
+  LINK
+}
+
+enum ShareRole {
+  VIEWER
+  EDITOR
+}
+
+enum RecoveryStatus {
+  REQUESTED
+  SUPERSEDED
+  COMPLETED
+  DELIVERY_FAILED
+}
+
+/// Local profile mirror of a verified Supabase Auth identity.
+model AppUser {
+  id          String   @id @db.Uuid
+  displayName String?  @map("display_name")
+  email       String
+  emailKey    String   @unique @map("email_key")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  dataRooms         DataRoom[]
+  createdNodes      Node[]                @relation("NodeCreatedBy")
+  recoveryRequests  AuthRecoveryRequest[]
+  ownerUsage        OwnerUsage?
+  createdShareGrants ShareGrant[]         @relation("ShareGrantCreatedBy")
+  receivedShareGrants ShareGrant[]        @relation("ShareGrantRecipient")
+  createdUploadSessions UploadSession[]
+
+  @@map("app_users")
+}
+
+/// Audit trail for a requested password-recovery link. Never stores a raw token or password.
+model AuthRecoveryRequest {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String?        @map("user_id") @db.Uuid
+  user              AppUser?       @relation(fields: [userId], references: [id])
+  emailHash         String         @map("email_hash")
+  providerTokenHash String         @unique @map("provider_token_hash")
+  status            RecoveryStatus @default(REQUESTED)
+  requestedAt       DateTime       @default(now()) @map("requested_at")
+  supersededAt      DateTime?      @map("superseded_at")
+  completedAt       DateTime?      @map("completed_at")
+
+  @@index([userId, requestedAt(sort: Desc)])
+  @@index([emailHash, requestedAt(sort: Desc)])
+  @@map("auth_recovery_requests")
+}
+
+/// A top-level owned Data Room. Its root is logical; there is no hidden root node.
+model DataRoom {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerUserId String   @map("owner_user_id") @db.Uuid
+  owner       AppUser  @relation(fields: [ownerUserId], references: [id])
+  name        String
+  isDefault   Boolean  @default(false) @map("is_default")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  nodes       Node[]
+  stats       DataRoomStats?
+  shareGrants ShareGrant[]
+
+  @@index([ownerUserId, createdAt(sort: Desc), id])
+  @@map("data_rooms")
+}
+
+/// The file-system catalog. A folder and a file are both addressable hierarchy items.
+model Node {
+  id                    String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dataRoomId            String   @map("data_room_id") @db.Uuid
+  dataRoom              DataRoom @relation(fields: [dataRoomId], references: [id])
+  parentNodeId          String?  @map("parent_node_id") @db.Uuid
+  parent                Node?    @relation("NodeParent", fields: [parentNodeId, dataRoomId], references: [id, dataRoomId])
+  children              Node[]   @relation("NodeParent")
+  kind                  NodeKind
+  name                  String
+  nameKey               String   @map("name_key")
+  blocksInheritedShares Boolean  @default(false) @map("blocks_inherited_shares")
+  createdBy             String   @map("created_by") @db.Uuid
+  creator               AppUser  @relation("NodeCreatedBy", fields: [createdBy], references: [id])
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  fileObject     FileObject?
+  folderStats    FolderStats?
+  shareGrants    ShareGrant[]
+  uploadSessions UploadSession[]
+
+  @@unique([id, dataRoomId])
+  @@index([dataRoomId, parentNodeId, kind, nameKey, id])
+  @@index([parentNodeId])
+  /// Declared here so `migrate dev` stops diffing it away. Created by hand in the
+  /// init migration; powers case-insensitive contains search (FUNCTION-002).
+  @@index([nameKey(ops: raw("gin_trgm_ops"))], type: Gin, map: "nodes_name_key_trgm_idx")
+  @@map("nodes")
+}
+
+/// File-only metadata and Storage identity. Exists only for FILE nodes.
+model FileObject {
+  nodeId      String     @id @map("node_id") @db.Uuid
+  node        Node       @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  bucket      String     @default("data-room-files")
+  objectKey   String     @unique @map("object_key")
+  mediaType   String     @map("media_type")
+  sizeBytes   BigInt     @map("size_bytes")
+  checksum    String?
+  status      FileStatus @default(PENDING)
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+
+  @@map("file_objects")
+}
+
+/// Short-lived upload reservation linking signed-URL issuance to completion.
+model UploadSession {
+  id             String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fileNodeId     String              @map("file_node_id") @db.Uuid
+  fileNode       Node                @relation(fields: [fileNodeId], references: [id], onDelete: Cascade)
+  createdBy      String              @map("created_by") @db.Uuid
+  creator        AppUser             @relation(fields: [createdBy], references: [id])
+  expectedSize   BigInt              @map("expected_size")
+  expectedType   String              @map("expected_type")
+  status         UploadSessionStatus @default(PENDING)
+  expiresAt      DateTime            @map("expires_at")
+  completedAt    DateTime?           @map("completed_at")
+  createdAt      DateTime            @default(now()) @map("created_at")
+
+  @@index([status, expiresAt])
+  /// Serves the account-quota reservation sum in readOwnerStorageUsage.
+  @@index([createdBy, status, expiresAt])
+  @@map("upload_sessions")
+}
+
+/// Permissioned shares and public links. Handles both modes without a polymorphic target table.
+model ShareGrant {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dataRoomId       String           @map("data_room_id") @db.Uuid
+  dataRoom         DataRoom         @relation(fields: [dataRoomId], references: [id])
+  scopeNodeId      String?          @map("scope_node_id") @db.Uuid
+  scopeNode        Node?            @relation(fields: [scopeNodeId], references: [id], onDelete: Cascade)
+  subjectType      ShareSubjectType @map("subject_type")
+  recipientUserId  String?          @map("recipient_user_id") @db.Uuid
+  recipient        AppUser?         @relation("ShareGrantRecipient", fields: [recipientUserId], references: [id])
+  tokenHash        String?          @unique @map("token_hash")
+  role             ShareRole        @default(VIEWER)
+  expiresAt        DateTime?        @map("expires_at")
+  revokedAt        DateTime?        @map("revoked_at")
+  createdBy        String           @map("created_by") @db.Uuid
+  creator          AppUser          @relation("ShareGrantCreatedBy", fields: [createdBy], references: [id])
+  createdAt        DateTime         @default(now()) @map("created_at")
+
+  @@index([recipientUserId, dataRoomId, scopeNodeId])
+  @@map("share_grants")
+}
+
+/// Constant-time folder quota and subtree statistics. Exists only for FOLDER nodes.
+model FolderStats {
+  folderNodeId          String   @id @map("folder_node_id") @db.Uuid
+  node                  Node     @relation(fields: [folderNodeId], references: [id], onDelete: Cascade)
+  directFileCount       Int      @default(0) @map("direct_file_count")
+  directFolderCount     Int      @default(0) @map("direct_folder_count")
+  descendantFileCount   Int      @default(0) @map("descendant_file_count")
+  descendantFolderCount Int      @default(0) @map("descendant_folder_count")
+  descendantSizeBytes   BigInt   @default(0) @map("descendant_size_bytes")
+  revision              Int      @default(0)
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  @@map("folder_stats")
+}
+
+/// Root-level equivalent of folder_stats, one row per Data Room.
+model DataRoomStats {
+  dataRoomId            String   @id @map("data_room_id") @db.Uuid
+  dataRoom              DataRoom @relation(fields: [dataRoomId], references: [id], onDelete: Cascade)
+  directFileCount       Int      @default(0) @map("direct_file_count")
+  directFolderCount     Int      @default(0) @map("direct_folder_count")
+  descendantFileCount   Int      @default(0) @map("descendant_file_count")
+  descendantFolderCount Int      @default(0) @map("descendant_folder_count")
+  descendantSizeBytes   BigInt   @default(0) @map("descendant_size_bytes")
+  revision              Int      @default(0)
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  @@map("data_room_stats")
+}
+
+/// Owner-level active-folder quota, independent of any single Data Room.
+model OwnerUsage {
+  ownerUserId      String   @id @map("owner_user_id") @db.Uuid
+  owner            AppUser  @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  activeFolderCount Int     @default(0) @map("active_folder_count")
+  revision         Int      @default(0)
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  @@map("owner_usage")
+}

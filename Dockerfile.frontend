@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+
+# ---- deps ----
+FROM node:24-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci
+
+# ---- build ----
+FROM node:24-slim AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json package-lock.json* ./
+COPY tsconfig.json tsconfig.frontend.json tsconfig.backend.json vite.config.ts ./
+COPY frontend ./frontend
+
+# Public build-time values only — never a secret key or database URL. The
+# Supabase "publishable key" is intentionally public (ADR-005) and is safe to
+# embed in the built bundle; Docker's linter flags ARG/ENV names containing
+# "KEY" generically, which is a false positive here.
+ARG VITE_API_BASE_URL
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_PUBLISHABLE_KEY
+ENV VITE_API_BASE_URL=$VITE_API_BASE_URL \
+    VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
+    VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY
+
+RUN npx vite build
+
+# ---- runtime ----
+FROM nginx:1.27-alpine AS runtime
+COPY --from=build /app/dist/frontend /usr/share/nginx/html
+COPY nginx.frontend.conf.template /etc/nginx/templates/default.conf.template
+ENV PORT=8080
+EXPOSE 8080
+CMD ["nginx", "-g", "daemon off;"]

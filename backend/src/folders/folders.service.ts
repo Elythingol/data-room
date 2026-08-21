@@ -88,7 +88,7 @@ export class FoldersService {
         ...cursorFilter,
         OR: [{ kind: NodeKind.FOLDER }, { kind: NodeKind.FILE, fileObject: { status: 'READY' } }],
       },
-      include: { fileObject: true },
+      include: { fileObject: true, folderStats: true },
       orderBy: [{ kind: 'asc' }, { nameKey: 'asc' }, { id: 'asc' }],
       take: DEFAULT_PAGE_SIZE + 1,
     });
@@ -100,7 +100,13 @@ export class FoldersService {
       kind: n.kind,
       name: n.name,
       createdAt: n.createdAt,
-      sizeBytes: n.fileObject ? n.fileObject.sizeBytes.toString() : null,
+      // A folder reports its whole subtree, read from the maintained counter rather
+      // than summed per row. Its stats row is written when the folder is created, so
+      // a missing one means nothing has been counted yet.
+      sizeBytes:
+        n.kind === NodeKind.FOLDER
+          ? (n.folderStats?.descendantSizeBytes.toString() ?? '0')
+          : (n.fileObject?.sizeBytes.toString() ?? null),
     }));
 
     const last = page[page.length - 1];

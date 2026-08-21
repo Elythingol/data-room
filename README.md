@@ -1,11 +1,34 @@
 # Data Room
 
-> Built by the oh-my-claudecode agent orchestration teams, implementing a set of functional and
-> technical specifications that were written before any code existed.
-
 A private document data room: nested folders, PDF-only files, public and private sharing with
 inherited access control and privacy boundaries, global metadata search, and per-file upload
 progress.
+
+## How this project was built
+
+Built by the oh-my-claudecode agent orchestration teams. The functional and technical
+specifications existed first: the agents implemented against them rather than inventing the
+requirements along the way, so the specs were the input to the build, not a write-up produced
+afterwards.
+
+Work was split across orchestrated lanes — planning and research, implementation, then a separate
+review and verification pass — so that no agent approved its own output. Every behavioural claim
+was checked against a running system before a task was called done.
+
+## Design decisions
+
+- **MUI drives all styling.** There is no parallel CSS layer to keep in sync. Theme tokens are the
+  single source of truth for colour, spacing, and elevation, which is what makes light/dark/system
+  a one-line change rather than a second stylesheet.
+- **A single-page app, not server rendering.** The product is a signed-in tool with no public
+  content to index, so SSR would add a server runtime and a hydration story for no benefit. A
+  static bundle plus a REST API is the simpler thing that fits.
+- **One repository, one config.** Frontend and backend share a single `package.json`, one ESLint
+  and Prettier setup, and one lockfile. One dependency graph to manage, one commit to review, and
+  both services deploy from the same repository.
+- **Supabase for authentication.** Email/password, OAuth, password recovery, and JWT verification
+  are bought rather than built. The backend only verifies tokens and mirrors the identity locally,
+  which removed an entire subsystem from the build without giving up control of the data model.
 
 ## Stack
 
@@ -54,6 +77,70 @@ NestJS 11, served under a configurable `api/v1` prefix.
   by descendants, except where a node is marked as a privacy boundary that stops inheritance.
 - **Names and paths stay private.** Storage keys are UUID-based, so renaming or moving a file
   touches PostgreSQL only and never copies document bytes.
+
+## Data model
+
+```mermaid
+erDiagram
+    AppUser        ||--o{ DataRoom      : owns
+    AppUser        ||--o| OwnerUsage    : "usage counters"
+    DataRoom       ||--o{ Node          : contains
+    DataRoom       ||--o| DataRoomStats : "root counters"
+    DataRoom       ||--o{ ShareGrant    : "shared via"
+    Node           ||--o{ Node          : "parent of"
+    Node           ||--o| FileObject    : "file bytes"
+    Node           ||--o| FolderStats   : "folder counters"
+    Node           ||--o{ UploadSession : "reserved by"
+    Node           ||--o{ ShareGrant    : "scope of"
+    AppUser        ||--o{ ShareGrant    : "recipient of"
+```
+
+| Table                              | Holds                                                                                         |
+| ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `app_users`                        | Local mirror of a verified Supabase identity, so every foreign key stays inside this database |
+| `data_rooms`                       | A top-level owned space; one is marked as the owner's default                                 |
+| `nodes`                            | The whole hierarchy — folders and files are the same row shape, distinguished by `kind`       |
+| `file_objects`                     | 1:1 with a FILE node: bucket, opaque object key, size, media type, and readiness status       |
+| `upload_sessions`                  | A short-lived reservation linking a signed upload URL to its eventual completion              |
+| `share_grants`                     | One row per grant, for both named recipients and public links, scoped to a room or a node     |
+| `folder_stats` / `data_room_stats` | Maintained direct and subtree counters, plus subtree byte totals                              |
+| `owner_usage`                      | Account-level counters that span every room an account owns                                   |
+
+Two shapes carry most of the design. A **file and a folder are the same node row**, so parentage,
+naming, and sharing have one implementation instead of two. And **statistics are columns, not
+queries** — every mutation updates them in the same transaction that changes the tree.
+
+## How it scales
+
+### How do you compute the total size and item count of a folder including its whole subtree?
+
+It is never computed at read time. `folder_stats` carries `descendant_file_count`,
+`descendant_folder_count`, and `descendant_size_bytes` for every folder, and `data_room_stats`
+carries the same at the room root.
+
+Every mutation that changes the tree — applies a
+delta. A recursive CTE walks from the touched
+parent to the root and adds the delta to each ancestor in one statement (project has fix on 10 lvl depth). Reads are a single-row and on load app has all statistic on hand.
+
+### What changes when one Data Room holds 100,000 files?
+
+- **Bucket size and DB scaling** - we can't store all in a single big bucket, we need to think how to scale storage room and scale postgres
+- **Review caching** - Mb move homepage data to Redis for speed delivery to user (since most users start from home page)
+- **Fast uploads** - Upload files quickly to somewhere with quick file write capability and them move them to regular storage with a job.
+- **Listings scoped to one parent.** list a folder, never a whole room, which keeps any single query small.
+- **Lazy loading and virtualisation on the client.** Fetch pages on demand, cache them, and render
+  only the rows in view.
+- **Search index.** Full-text indexing mb FTS with BM25 logic.
+- **Retention for operational rows.** Tables that only ever grow, such as upload records, need an
+  archival or cleanup policy to stay bounded.
+- **Backup plans** - a lot of files need a solid back up and restore strategy.
+- **ERR** - project need solid err handling and sync strategy if upload pass but record not inserted
+
+### How does sharing extend to per-user roles (viewer/editor) without remodeling?
+
+The schema already anticipates new roles. `share_grants.role` is a `ShareRole` enum with `VIEWER` and
+`EDITOR`, stored per grant, and the resolver already walks the ancestor chain to find which grant
+authorises a given node.
 
 ## Prerequisites
 

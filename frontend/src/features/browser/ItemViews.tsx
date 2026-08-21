@@ -30,8 +30,9 @@ export interface ItemViewProps {
   onItemActions?: (event: React.MouseEvent, item: NodeSummary) => void;
 }
 
-const secondaryText = (item: NodeSummary) =>
-  item.kind === 'FILE' && item.sizeBytes ? formatBytes(item.sizeBytes) : undefined;
+/** Files report their own size; folders report their whole subtree. */
+const sizeText = (item: NodeSummary) =>
+  item.sizeBytes === null ? undefined : formatBytes(item.sizeBytes);
 
 function ActionsButton({
   item,
@@ -65,7 +66,7 @@ function ListView({ items, showActions, onOpen, onItemContextMenu, onItemActions
           <ListItemIcon>
             <ItemIcon kind={item.kind} />
           </ListItemIcon>
-          <ListItemText primary={item.name} secondary={secondaryText(item)} />
+          <ListItemText primary={item.name} secondary={sizeText(item)} />
           {showActions && onItemActions && (
             <ListItemSecondaryAction>
               <ActionsButton item={item} onItemActions={onItemActions} />
@@ -146,7 +147,9 @@ function TilesView({
             {item.name}
           </Typography>
           <Typography variant="caption" color="text.secondary">
-            {item.kind === 'FOLDER' ? 'Folder' : (secondaryText(item) ?? 'PDF')}
+            {item.kind === 'FOLDER'
+              ? `Folder · ${sizeText(item) ?? '0 B'}`
+              : (sizeText(item) ?? 'PDF')}
           </Typography>
         </Paper>
       ))}
@@ -189,9 +192,7 @@ function DetailsView({
                 </Box>
               </TableCell>
               <TableCell>{item.kind === 'FOLDER' ? 'Folder' : 'PDF'}</TableCell>
-              <TableCell align="right">
-                {item.kind === 'FILE' && item.sizeBytes ? formatBytes(item.sizeBytes) : '—'}
-              </TableCell>
+              <TableCell align="right">{sizeText(item) ?? '—'}</TableCell>
               <TableCell>{formatDateTime(item.createdAt)}</TableCell>
               {showActions && (
                 <TableCell padding="checkbox">
